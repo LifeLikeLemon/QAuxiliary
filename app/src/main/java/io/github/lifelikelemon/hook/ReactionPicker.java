@@ -153,17 +153,13 @@ final class ReactionPicker {
                                 LinearLayout row = (LinearLayout) getObjectField(holder, "p");
                                 View previous = row.findViewWithTag(SEARCH_TAG);
                                 if (previous != null) row.removeView(previous);
+                                for (Object cell : cells) clearBinding((FrameLayout) cell);
                                 if (data != null && start == data.searchAt) {
                                     bindSearch(row, cells);
                                     return;
                                 }
                                 for (int i = 0; i < cells.length; i++) {
                                     FrameLayout cell = (FrameLayout) cells[i];
-                                    View old = cell.findViewWithTag(TAG);
-                                    if (old != null) {
-                                        cell.removeView(old);
-                                        cell.getChildAt(0).setVisibility(View.VISIBLE);
-                                    }
                                     if (data == null) continue;
                                     Item x = data.extra.get(start + i);
                                     if (x == null) continue;
@@ -739,10 +735,31 @@ final class ReactionPicker {
         }
     }
 
+    private static void clearBinding(FrameLayout cell) {
+        View old = cell.findViewWithTag(TAG);
+        if (old == null) return;
+        cell.setOnClickListener(null);
+        cell.setOnLongClickListener(null);
+        cell.setClickable(false);
+        cell.setLongClickable(false);
+        cell.setContentDescription(null);
+        cell.removeView(old);
+        cell.getChildAt(0).setVisibility(View.VISIBLE);
+    }
+
     private static void bindCell(FrameLayout cell, View view, Object owner, Catalog data, Item x) {
-        view.setOnClickListener(v -> react(owner, data, v, x));
-        view.setOnLongClickListener(
+        // Bind the entire native slot. Its child icon is decorative and never consumes taps.
+        view.setClickable(false);
+        view.setLongClickable(false);
+        view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        cell.setContentDescription(x.name);
+        cell.setOnClickListener(
                 v -> {
+                    if (view.getParent() == cell) react(owner, data, cell, x);
+                });
+        cell.setOnLongClickListener(
+                v -> {
+                    if (view.getParent() != cell || catalogs.get(owner) != data) return true;
                     toggle(v.getContext(), x);
                     ViewParent parent = v.getParent();
                     while (parent instanceof ViewGroup) {
@@ -780,11 +797,18 @@ final class ReactionPicker {
 
     private static void react(Object owner, Catalog data, View view, Item item) {
         try {
-            if (!view.isAttachedToWindow() || catalogs.get(owner) != data) return;
+            if (!view.isAttachedToWindow() || catalogs.get(owner) != data) {
+                XposedBridge.log("CustomEmojiReaction: skipped expired cell");
+                return;
+            }
             Object cb = callback(owner);
             Activity host = activity((Context) getObjectField(cb, "a"));
             if (host == null) host = activity(view.getContext());
-            if (host == null || host.isFinishing() || host.isDestroyed()) return;
+            if (host == null || host.isFinishing() || host.isDestroyed()) {
+                XposedBridge.log("CustomEmojiReaction: no active panel activity");
+                toast(view.getContext(), "回应面板已失效，请重新打开");
+                return;
+            }
             SearchBar bar = barFor(view);
             if (bar != null) bar.protectedUntil = 0;
             if (item.type == 1) {
@@ -833,6 +857,7 @@ final class ReactionPicker {
     }
 
     static final class Catalog {
+        final Set<Integer> galleryEmoji = new HashSet<>();
         final Set<Integer> mapped = new LinkedHashSet<>();
         final List<Item> qq = new ArrayList<>(), unicode = new ArrayList<>();
         final Map<Integer, Item> extra = new HashMap<>();
@@ -876,6 +901,14 @@ final class ReactionPicker {
                 }
             }
             if (found) insertAt = original.size();
+            // A valid local index can still be absent from the stock reaction gallery.
+            for (int i = insertAt; i < original.size(); i++) {
+                Object obj = original.get(i);
+                if (info.isInstance(obj) && getIntField(obj, "emotionType") == 2) {
+                    int code = getIntField(obj, "code");
+                    if (code >= 0 && code < validCount) galleryEmoji.add(code);
+                }
+            }
             for (Item x : qq) {
                 index.put(x.key, x);
                 if (!existing.contains(x.code)) additional.add(x);
@@ -957,7 +990,7 @@ final class ReactionPicker {
                     if (code >= 0 && code < codes.length) cp = codes[code];
                     if (cp >= 0 && valid(cp)) {
                         if (!seen.add(cp)) continue;
-                        if (code >= validCount) {
+                        if (code >= validCount || !galleryEmoji.contains(code)) {
                             Item value = index.get("2-" + cp);
                             if (value == null)
                                 value = new Item(2, cp, cp, new String(Character.toChars(cp)));
