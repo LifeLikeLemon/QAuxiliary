@@ -26,6 +26,7 @@ import io.github.qauxv.base.annotation.FunctionHookEntry
 import io.github.qauxv.base.annotation.UiItemAgentEntry
 import io.github.qauxv.dsl.FunctionEntryRouter
 import io.github.qauxv.hook.CommonSwitchFunctionHook
+import io.github.qauxv.util.hostInfo
 import io.github.qauxv.util.Initiator
 import io.github.qauxv.util.QQVersion
 import io.github.qauxv.util.requireRangeQQVersion
@@ -34,13 +35,13 @@ import io.github.qauxv.util.requireRangeQQVersion
 @UiItemAgentEntry
 object CustomEmojiReaction : CommonSwitchFunctionHook() {
     override val name = "自选表情回应"
-    override val description = "扩充原生更多表情回应列表，点分组标题搜索，长按扩展表情收藏"
+    override val description = "在原生表情回应面板顶部搜索，长按扩展表情收藏"
     override val uiItemLocation = FunctionEntryRouter.Locations.Auxiliary.MESSAGE_CATEGORY
     override val isAvailable = requireRangeQQVersion(QQVersion.QQ_9_3_50, QQVersion.QQ_9_3_50)
 
     override fun initOnce(): Boolean {
         if (!isAvailable) return false
-        ReactionPicker.install(Initiator.getHostClassLoader()) { isEnabled }
+        ReactionPicker.install(Initiator.getHostClassLoader(), hostInfo.application) { isEnabled }
         return true
     }
 }

@@ -116,9 +116,10 @@ final class ReactionPicker {
     private static final String TAG = "io.github.lifelikelemon.hook.cell";
     private static Class<?> info;
 
-    static void install(ClassLoader loader, java.util.function.BooleanSupplier enabled) {
+    static void install(
+            ClassLoader loader, Context context, java.util.function.BooleanSupplier enabled) {
         Class<?> adapter = findClass(UI + "MoreAdapter", loader);
-        Class<?> titleHolder = findClass(UI + "MoreAdapter$d", loader);
+
         Class<?> cellHolder = findClass(UI + "MoreAdapter$b", loader);
         info = findClass("com.tencent.mobileqq.emoticonview.SystemAndEmojiEmoticonInfo", loader);
         faces = findClass("com.tencent.mobileqq.emoticon.QQSysFaceUtil", loader);
@@ -133,19 +134,7 @@ final class ReactionPicker {
                         try {
                             Object holder = p.args[0], owner = p.thisObject;
                             Catalog data = catalogs.get(owner);
-                            if (titleHolder.isInstance(holder)) {
-                                TextView title = (TextView) getObjectField(holder, "p");
-                                if (title.getTag(0x7e0123fa) != null) {
-                                    title.setOnClickListener(null);
-                                    title.setClickable(false);
-                                    title.setTag(0x7e0123fa, null);
-                                }
-                                if (data != null) {
-                                    title.setTag(0x7e0123fa, Boolean.TRUE);
-                                    title.setText(title.getText() + "    ·    搜索");
-                                    title.setOnClickListener(v -> open(owner, data, v, null));
-                                }
-                            } else if (cellHolder.isInstance(holder)) {
+                            if (cellHolder.isInstance(holder)) {
                                 Object[] cells = (Object[]) getObjectField(holder, "r");
                                 int start = (int) p.args[1] * cells.length;
                                 for (int i = 0; i < cells.length; i++) {
@@ -190,6 +179,8 @@ final class ReactionPicker {
                 List.class,
                 new XC_MethodHook() {
                     protected void beforeHookedMethod(MethodHookParam p) {
+                        Catalog current = catalogs.get(p.thisObject);
+                        if (current != null && current.updating) return;
                         catalogs.remove(p.thisObject);
                         if (!enabled.getAsBoolean() || !(p.args[0] instanceof List)) return;
                         try {
@@ -197,13 +188,7 @@ final class ReactionPicker {
                             if (columns < 1 || columns > 32) return;
                             List<?> initial = (List<?>) p.args[0];
                             if (initial.isEmpty()) return;
-                            SharedPreferences preferences = null;
-                            try {
-                                Object cb = callback(p.thisObject);
-                                preferences = prefs((Context) getObjectField(cb, "a"));
-                            } catch (Throwable ignored) {
-                                // The first dataset may arrive before the selection callback.
-                            }
+                            SharedPreferences preferences = prefs(context);
                             Catalog data = new Catalog();
                             ArrayList<Object> extended = data.extend(initial, columns, preferences);
                             catalogs.put(p.thisObject, data);
@@ -213,6 +198,210 @@ final class ReactionPicker {
                         }
                     }
                 });
+        Class<?> recycler = findClass("androidx.recyclerview.widget.RecyclerView", loader);
+        findAndHookMethod(
+                findClass(UI + "PopupWindow", loader),
+                "o",
+                new XC_MethodHook() {
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        if (p.hasThrowable() || !enabled.getAsBoolean()) return;
+                        try {
+                            PopupWindow window = (PopupWindow) callMethod(p.thisObject, "d");
+                            if (!window.isShowing()
+                                    || !(window.getContentView() instanceof FrameLayout)) return;
+                            FrameLayout root = (FrameLayout) window.getContentView();
+                            for (int i = 0; i < root.getChildCount(); i++) {
+                                View list = root.getChildAt(i);
+                                if (!recycler.isInstance(list)) continue;
+                                Object owner = callMethod(list, "getAdapter");
+                                if (!adapter.isInstance(owner)) continue;
+                                SearchBar.attach(root, list, window, owner);
+                                break;
+                            }
+                        } catch (Throwable e) {
+                            log(e);
+                        }
+                    }
+                });
+    }
+
+    private static class SearchBar extends LinearLayout {
+        final PopupWindow window;
+        final Object owner;
+        final View list;
+        final int previousMargin, originalMode, originalSoftInput;
+        final boolean originalFocus;
+        final EditText input;
+        final TextView clear;
+        boolean editing, detached;
+        final Runnable filter = () -> apply(true);
+
+        int dp(int n) {
+            return Math.round(n * getResources().getDisplayMetrics().density);
+        }
+
+        static void attach(FrameLayout root, View list, PopupWindow window, Object owner) {
+            for (int i = root.getChildCount() - 1; i >= 0; i--) {
+                View child = root.getChildAt(i);
+                if (child instanceof SearchBar) {
+                    SearchBar old = (SearchBar) child;
+                    if (!old.detached && old.owner == owner) return;
+                    root.removeViewAt(i);
+                }
+            }
+            SearchBar bar = new SearchBar(list, window, owner);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, bar.dp(46), Gravity.TOP);
+            lp.setMargins(bar.dp(10), bar.dp(6), bar.dp(10), 0);
+            root.addView(bar, lp);
+            bar.margin(bar.previousMargin + bar.dp(54));
+        }
+
+        void margin(int top) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) list.getLayoutParams();
+            lp.topMargin = top;
+            list.setLayoutParams(lp);
+        }
+
+        SearchBar(View view, PopupWindow popup, Object adapter) {
+            super(view.getContext());
+            list = view;
+            window = popup;
+            owner = adapter;
+            originalFocus = window.isFocusable();
+            originalMode = window.getInputMethodMode();
+            originalSoftInput = window.getSoftInputMode();
+            previousMargin = ((FrameLayout.LayoutParams) list.getLayoutParams()).topMargin;
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            boolean night =
+                    (getResources().getConfiguration().uiMode
+                                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                            == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            int ink = night ? 0xfff1f3f7 : 0xff181c24, sub = night ? 0xffbcc2cf : 0xff626b79;
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setCornerRadius(dp(13));
+            bg.setColor(night ? 0xff33363d : 0xffeef1f6);
+            setBackground(bg);
+            ImageView icon = new ImageView(getContext());
+            icon.setImageResource(android.R.drawable.ic_menu_search);
+            icon.setColorFilter(sub);
+            icon.setPadding(dp(9), dp(10), dp(5), dp(10));
+            icon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(icon, new LayoutParams(dp(38), -1));
+            input = new EditText(getContext());
+            input.setSingleLine();
+            input.setBackground(null);
+            input.setPadding(0, 0, 0, 0);
+            input.setTextSize(15);
+            input.setTextColor(ink);
+            input.setHintTextColor(sub);
+            input.setHint("搜索表情、编号或 Emoji");
+            input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+            input.setFocusableInTouchMode(false);
+            input.setFocusable(false);
+            addView(input, new LayoutParams(0, -1, 1));
+            clear = new TextView(getContext());
+            clear.setGravity(Gravity.CENTER);
+            clear.setText("×");
+            clear.setTextSize(23);
+            clear.setTextColor(sub);
+            clear.setContentDescription("清空搜索");
+            clear.setVisibility(GONE);
+            addView(clear, new LayoutParams(dp(44), -1));
+            clear.setOnClickListener(
+                    v -> {
+                        input.setText("");
+                        begin();
+                    });
+            setOnClickListener(v -> begin());
+            input.setOnClickListener(v -> begin());
+            input.setOnEditorActionListener(
+                    (v, id, event) -> {
+                        finishInput();
+                        return true;
+                    });
+            input.addTextChangedListener(
+                    new TextWatcher() {
+                        public void beforeTextChanged(CharSequence s, int a, int b, int d) {}
+
+                        public void onTextChanged(CharSequence s, int a, int b, int d) {}
+
+                        public void afterTextChanged(Editable s) {
+                            clear.setVisibility(s.length() == 0 ? GONE : VISIBLE);
+                            removeCallbacks(filter);
+                            postDelayed(filter, 55);
+                        }
+                    });
+        }
+
+        void begin() {
+            if (detached || !window.isShowing()) return;
+            if (!editing) {
+                editing = true;
+                window.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN);
+                window.setFocusable(true);
+                window.update();
+                input.setFocusableInTouchMode(true);
+            }
+            input.requestFocus();
+            input.postDelayed(
+                    () -> {
+                        if (!editing || detached) return;
+                        android.view.inputmethod.InputMethodManager ime =
+                                getContext()
+                                        .getSystemService(
+                                                android.view.inputmethod.InputMethodManager.class);
+                        if (ime != null) ime.showSoftInput(input, 0);
+                    },
+                    100);
+        }
+
+        void finishInput() {
+            if (!editing) return;
+            editing = false;
+            android.view.inputmethod.InputMethodManager ime =
+                    getContext()
+                            .getSystemService(android.view.inputmethod.InputMethodManager.class);
+            if (ime != null && input.getWindowToken() != null)
+                ime.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            input.clearFocus();
+            input.setFocusable(false);
+            window.setFocusable(originalFocus);
+            window.setInputMethodMode(originalMode);
+            window.setSoftInputMode(originalSoftInput);
+            if (window.isShowing() && !detached) window.update();
+        }
+
+        void apply(boolean scroll) {
+            if (detached || !window.isShowing()) return;
+            Catalog data = catalogs.get(owner);
+            if (data == null || data.updating) return;
+            try {
+                if (Boolean.TRUE.equals(callMethod(list, "isComputingLayout"))) {
+                    postOnAnimation(filter);
+                    return;
+                }
+                data.updating = true;
+                List<Object> result = data.render(input.getText().toString(), prefs(getContext()));
+                callMethod(owner, "n0", result);
+                if (scroll) callMethod(list, "scrollToPosition", 0);
+            } catch (Throwable e) {
+                log(e);
+            } finally {
+                data.updating = false;
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            detached = true;
+            removeCallbacks(filter);
+            finishInput();
+            margin(previousMargin);
+            super.onDetachedFromWindow();
+        }
     }
 
     private static Object callback(Object adapter) {
@@ -239,6 +428,18 @@ final class ReactionPicker {
         view.setOnLongClickListener(
                 v -> {
                     toggle(v.getContext(), x);
+                    ViewParent parent = v.getParent();
+                    while (parent instanceof ViewGroup) {
+                        ViewGroup group = (ViewGroup) parent;
+                        for (int j = 0; j < group.getChildCount(); j++) {
+                            if (group.getChildAt(j) instanceof SearchBar) {
+                                SearchBar bar = (SearchBar) group.getChildAt(j);
+                                bar.post(() -> bar.apply(false));
+                                return true;
+                            }
+                        }
+                        parent = group.getParent();
+                    }
                     return true;
                 });
         cell.getChildAt(0).setVisibility(View.INVISIBLE);
@@ -268,8 +469,7 @@ final class ReactionPicker {
             if (host == null) host = activity(view.getContext());
             if (host == null || host.isFinishing() || host.isDestroyed()) return;
             Picker picker = new Picker(host, cb, getObjectField(cb, "b"), data);
-            if (item == null) picker.search();
-            else picker.confirm(item);
+            picker.confirm(item);
         } catch (Throwable e) {
             log(e);
             toast(view.getContext(), "打开回应失败");
@@ -312,30 +512,87 @@ final class ReactionPicker {
         Object blank;
         int columns;
 
-        ArrayList<Object> extend(List<?> nativeItems, int count, SharedPreferences prefs) {
+        List<?> original;
+        boolean updating;
+        int insertAt;
+        final List<Item> additional = new ArrayList<>();
+        final Map<String, Item> index = new HashMap<>();
+
+        ArrayList<Object> extend(List<?> nativeItems, int count, SharedPreferences preferences) {
             columns = count;
             load();
-            ArrayList<Object> out = new ArrayList<>(nativeItems);
+            original = new ArrayList<>(nativeItems);
             blank = newInstance(info, 7, 2, -1, "", false);
-            pad(out);
-            Map<String, Item> index = new HashMap<>();
-            for (Item x : qq) index.put(x.key, x);
-            for (Item x : unicode) index.put(x.key, x);
-            List<Item> saved = new ArrayList<>();
-            if (prefs != null)
-                for (String key : prefs.getString("stars", "").split(","))
-                    if (index.containsKey(key)) saved.add(index.get(key));
-            Collections.reverse(saved);
-            group(out, "我的收藏", saved);
+            String recent = (String) getStaticObjectField(info, "TITLE_OFTEN");
             Set<Integer> existing = new HashSet<>();
-            for (Object obj : nativeItems)
-                if (info.isInstance(obj) && getIntField(obj, "emotionType") == 1)
-                    existing.add(getIntField(obj, "code"));
-            List<Item> other = new ArrayList<>();
-            for (Item x : qq) if (!existing.contains(x.code)) other.add(x);
-            group(out, "更多 QQ 表情", other);
+            boolean found = false;
+            for (int i = 0; i < original.size(); i++) {
+                Object obj = original.get(i);
+                if (!info.isInstance(obj)) continue;
+                int type = getIntField(obj, "emotionType");
+                if (type == 1) existing.add(getIntField(obj, "code"));
+                if (type != 3 || i % columns != 0) continue;
+                if (found) {
+                    insertAt = i;
+                    found = false;
+                    continue;
+                }
+                String title = (String) getObjectField(obj, "title");
+                if (title != null
+                        && (title.equals(recent)
+                                || title.contains("最近使用")
+                                || title.contains("最近回应"))) found = true;
+            }
+            if (found) insertAt = original.size();
+            for (Item x : qq) {
+                index.put(x.key, x);
+                if (!existing.contains(x.code)) additional.add(x);
+            }
+            for (Item x : unicode) index.put(x.key, x);
+            return render("", preferences);
+        }
+
+        ArrayList<Object> render(String text, SharedPreferences preferences) {
+            extra.clear();
+            ArrayList<Object> out = new ArrayList<>();
+            String s = text.trim().replace("\uFE0F", "");
+            if (!s.isEmpty()) {
+                List<Item> results = new ArrayList<>();
+                if (valid(s.codePointAt(0))) {
+                    if (s.codePointCount(0, s.length()) == 1) {
+                        int cp = s.codePointAt(0);
+                        results.add(new Item(2, cp, cp, s));
+                    }
+                } else {
+                    String hex = s.replaceFirst("(?i)^U\\+", "");
+                    for (Item x : qq)
+                        if (x.name.contains(s) || Integer.toString(x.id).equals(s)) results.add(x);
+                    for (Item x : unicode)
+                        if (Integer.toHexString(x.id).equalsIgnoreCase(hex)
+                                || Integer.toString(x.id).equals(s)) results.add(x);
+                }
+                if (results.isEmpty()) header(out, "没有匹配的表情");
+                else group(out, "搜索结果 · " + results.size(), results);
+                return out;
+            }
+            out.addAll(original.subList(0, insertAt));
+            pad(out);
+            List<Item> saved = new ArrayList<>();
+            for (String key : preferences.getString("stars", "").split(","))
+                if (index.containsKey(key)) saved.add(index.get(key));
+            Collections.reverse(saved);
+            if (saved.isEmpty()) header(out, "我的收藏 · 长按扩展表情收藏");
+            else group(out, "我的收藏", saved);
+            out.addAll(original.subList(insertAt, original.size()));
+            pad(out);
+            group(out, "更多 QQ 表情", additional);
             group(out, "全部 Emoji", unicode);
             return out;
+        }
+
+        void header(List<Object> out, String name) {
+            out.add(newInstance(info, 7, 3, -1, name, false));
+            pad(out);
         }
 
         void pad(List<Object> out) {
@@ -344,8 +601,7 @@ final class ReactionPicker {
 
         void group(List<Object> out, String name, List<Item> items) {
             if (items.isEmpty()) return;
-            out.add(newInstance(info, 7, 3, -1, name, false));
-            pad(out);
+            header(out, name);
             for (Item item : items) {
                 extra.put(out.size(), item);
                 out.add(blank);
@@ -403,145 +659,17 @@ final class ReactionPicker {
         }
     }
 
-    static class Picker extends BaseAdapter {
+    static class Picker {
         final Activity c;
         final Object callback, record;
-        final Catalog data;
-        final List<Item> rows = new ArrayList<>();
         final Set<Integer> mapped;
-        AlertDialog dialog;
-        EditText query;
-        TextView status;
-        GridView grid;
 
         Picker(Activity activity, Object cb, Object message, Catalog catalog) {
             c = activity;
             callback = cb;
             record = message;
-            data = catalog;
-            mapped = data.mapped;
-        }
 
-        int dp(int n) {
-            return Math.round(n * c.getResources().getDisplayMetrics().density);
-        }
-
-        void search() {
-            LinearLayout box = new LinearLayout(c);
-            box.setOrientation(LinearLayout.VERTICAL);
-            box.setPadding(dp(16), dp(10), dp(16), 0);
-            query = new EditText(c);
-            query.setTextSize(15);
-            query.setSingleLine();
-            query.setHint("表情名称、编号或粘贴 Emoji");
-            query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
-            box.addView(query, new LinearLayout.LayoutParams(-1, dp(48)));
-            status = new TextView(c);
-            status.setTextSize(12);
-            status.setPadding(dp(5), dp(4), 0, dp(6));
-            box.addView(status);
-            grid = new GridView(c);
-            grid.setNumColumns(GridView.AUTO_FIT);
-            grid.setColumnWidth(dp(48));
-            grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-            grid.setAdapter(this);
-            grid.setOnItemClickListener(
-                    (p, v, i, id) -> {
-                        if (i >= 0 && i < rows.size()) confirm(rows.get(i));
-                    });
-            grid.setOnItemLongClickListener(
-                    (p, v, i, id) -> {
-                        if (i >= 0 && i < rows.size()) {
-                            toggle(c, rows.get(i));
-                            refresh();
-                        }
-                        return true;
-                    });
-            box.addView(
-                    grid,
-                    new LinearLayout.LayoutParams(
-                            -1,
-                            Math.min(
-                                    dp(208),
-                                    c.getResources().getDisplayMetrics().heightPixels / 4)));
-            query.addTextChangedListener(
-                    new TextWatcher() {
-                        public void beforeTextChanged(CharSequence s, int a, int b, int d) {}
-
-                        public void onTextChanged(CharSequence s, int a, int b, int d) {}
-
-                        public void afterTextChanged(Editable s) {
-                            refresh();
-                            grid.setSelection(0);
-                        }
-                    });
-            refresh();
-            dialog = new AlertDialog.Builder(c).setView(box).setNegativeButton("关闭", null).create();
-            Window w = dialog.getWindow();
-            w.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
-            w.setSoftInputMode(
-                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-                            | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-            query.requestFocus();
-            dialog.show();
-        }
-
-        void refresh() {
-            rows.clear();
-            String s = query.getText().toString().trim().replace("\uFE0F", "");
-            if (!s.isEmpty() && valid(s.codePointAt(0))) {
-                if (s.codePointCount(0, s.length()) == 1) {
-                    int cp = s.codePointAt(0);
-                    rows.add(new Item(2, cp, cp, s));
-                }
-            } else {
-                String hex = s.replaceFirst("(?i)^U\\+", "");
-                for (Item x : data.qq)
-                    if (x.name.contains(s) || Integer.toString(x.id).equals(s)) rows.add(x);
-                for (Item x : data.unicode)
-                    if (s.isEmpty()
-                            || Integer.toHexString(x.id).equalsIgnoreCase(hex)
-                            || Integer.toString(x.id).equals(s)) rows.add(x);
-            }
-            if (s.isEmpty()) {
-                List<String> keys = new ArrayList<>(favorites(c));
-                if (!keys.isEmpty())
-                    rows.sort((a, b) -> Integer.compare(keys.indexOf(b.key), keys.indexOf(a.key)));
-            }
-            status.setText(
-                    rows.isEmpty()
-                            ? "没有匹配的表情"
-                            : s.isEmpty() ? "收藏优先 · 长按表情可收藏或移除" : "搜索结果 · " + rows.size());
-            notifyDataSetChanged();
-        }
-
-        public int getCount() {
-            return rows.size();
-        }
-
-        public Object getItem(int i) {
-            return rows.get(i);
-        }
-
-        public long getItemId(int i) {
-            return i;
-        }
-
-        public View getView(int i, View old, ViewGroup parent) {
-            Item x = rows.get(i);
-            TextView t = old instanceof TextView ? (TextView) old : new TextView(c);
-            t.setGravity(Gravity.CENTER);
-            t.setHeight(dp(50));
-            t.setMaxLines(2);
-            t.setTextSize(x.type == 1 ? 11 : 25);
-            t.setContentDescription(x.name);
-            Drawable face = x.type == 1 ? drawable(x, t) : null;
-            if (face != null) face.setBounds(0, 0, dp(30), dp(30));
-            t.setText(face != null ? "" : x.name);
-            t.setPadding(0, face == null ? 0 : dp(9), 0, 0);
-            t.setGravity(face == null ? Gravity.CENTER : Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-            t.setCompoundDrawables(null, face, null, null);
-            return t;
+            mapped = catalog.mapped;
         }
 
         void confirm(Item x) {
@@ -558,46 +686,38 @@ final class ReactionPicker {
                 return;
             }
             if (x.type == 2 && !mapped.contains(x.id)) label += "\n试用表情，QQ 可能不支持或不显示。";
-            AlertDialog confirmation =
-                    new AlertDialog.Builder(c)
-                            .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
-                            .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton(
-                                    remove ? "取消回应" : "回应",
-                                    (d, w) -> {
-                                        try {
-                                            if ((dialog != null && !dialog.isShowing())
-                                                    || c.isDestroyed()
-                                                    || c.isFinishing())
-                                                throw new IllegalStateException();
-                                            if (x.type == 2) {
-                                                if (reacted(record, x.id) != remove) {
-                                                    toast(c, "回应状态已变化，请重新选择");
-                                                    return;
-                                                }
-                                                sendEmoji(c, record, x, !remove);
-                                            } else {
-                                                callMethod(callback, "a", x.type, x.code);
-                                            }
-                                            if (dialog != null) dialog.dismiss();
-                                            if (x.type == 2) {
-                                                Object popup = getObjectField(callback, "c");
-                                                if (popup != null
-                                                        && getObjectField(callback, "b") == record)
-                                                    callMethod(popup, "b");
-                                            }
-                                        } catch (Throwable e) {
-                                            log(e);
-                                            toast(c, "本地调用异常 · " + e.getClass().getSimpleName());
+            new AlertDialog.Builder(c)
+                    .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
+                    .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton(
+                            remove ? "取消回应" : "回应",
+                            (d, w) -> {
+                                try {
+                                    if (c.isDestroyed() || c.isFinishing())
+                                        throw new IllegalStateException();
+                                    if (x.type == 2) {
+                                        if (reacted(record, x.id) != remove) {
+                                            toast(c, "回应状态已变化，请重新选择");
+                                            return;
                                         }
-                                    })
-                            .show();
-            if (dialog != null)
-                dialog.setOnDismissListener(
-                        ignored -> {
-                            if (confirmation.isShowing()) confirmation.dismiss();
-                        });
+                                        sendEmoji(c, record, x, !remove);
+                                    } else {
+                                        callMethod(callback, "a", x.type, x.code);
+                                    }
+
+                                    if (x.type == 2) {
+                                        Object popup = getObjectField(callback, "c");
+                                        if (popup != null
+                                                && getObjectField(callback, "b") == record)
+                                            callMethod(popup, "b");
+                                    }
+                                } catch (Throwable e) {
+                                    log(e);
+                                    toast(c, "本地调用异常 · " + e.getClass().getSimpleName());
+                                }
+                            })
+                    .show();
         }
     }
 }
