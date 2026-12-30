@@ -244,6 +244,61 @@ final class ReactionPicker {
                         }
                     }
                 });
+        try {
+            Class<?> recent = findClass("com.tencent.qqnt.aio.emoReply.c", loader);
+            Class<?> constants = findClass("com.tencent.mobileqq.text.EmotcationConstants", loader);
+            findAndHookMethod(
+                    recent,
+                    "c",
+                    int.class,
+                    Integer.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam p) {
+                            if (p.hasThrowable()
+                                    || !enabled.getAsBoolean()
+                                    || !(p.getResult() instanceof List)) return;
+                            try {
+                                List<?> original = (List<?>) p.getResult();
+                                int limit = (Integer) p.args[0];
+                                if (limit <= 0) return;
+                                int count = getStaticIntField(constants, "VALID_EMOJI_COUNT");
+                                List<Object> out = new ArrayList<>();
+                                Set<String> seen = new HashSet<>();
+                                appendPreview(out, original, limit, count, seen);
+                                if (out.size() >= limit) return;
+                                // b() returns the full recent list followed by QQ defaults. Never
+                                // edit it.
+                                List<?> all = (List<?>) callMethod(p.thisObject, "b", p.args[1]);
+                                appendPreview(out, all, limit, count, seen);
+                                if (!out.isEmpty()) p.setResult(out);
+                            } catch (Throwable e) {
+                                log(e);
+                            }
+                        }
+                    });
+        } catch (Throwable e) {
+            log(e);
+        }
+    }
+
+    // Both native menu layouts drop null drawables after truncating the list.
+    // Keep QQ's original objects and click handlers for every visible shortcut.
+    static void appendPreview(
+            List<Object> out, List<?> candidates, int limit, int count, Set<String> seen) {
+        for (Object entry : candidates) {
+            if (out.size() >= limit) break;
+            if (entry == null) continue;
+            try {
+                int type = (Integer) callMethod(entry, "c");
+                int code = (Integer) callMethod(entry, "getCode");
+                if (code < 0 || (type == 2 && code >= count) || !seen.add(type + "-" + code))
+                    continue;
+                if (callMethod(entry, "a") != null) out.add(entry);
+            } catch (Throwable ignored) {
+                // A stale recent can reference a resource QQ no longer has.
+            }
+        }
     }
 
     // Only ignore QQ's automatic menu collapse during the IME handoff for this popup.
@@ -290,7 +345,14 @@ final class ReactionPicker {
                                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                         == android.content.res.Configuration.UI_MODE_NIGHT_YES;
         TextView button = new TextView(ctx);
-        button.setTag(SEARCH_TAG);
+        LinearLayout section = new LinearLayout(ctx);
+        section.setOrientation(LinearLayout.VERTICAL);
+        section.setTag(SEARCH_TAG);
+        View divider = new View(ctx);
+        divider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        divider.setBackgroundColor(dark ? 0x38ffffff : 0x25000000);
+        section.addView(
+                divider, new LinearLayout.LayoutParams(-1, Math.max(1, Math.round(0.75f * d))));
         button.setText("搜索表情、编号或 Emoji");
         button.setTextSize(14);
         int color = dark ? 0xffcdd4df : 0xff505c6e;
@@ -317,8 +379,12 @@ final class ReactionPicker {
                     if (bar != null) bar.begin();
                 });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, (int) (46 * d));
-        lp.setMargins((int) (6 * d), (int) (3 * d), (int) (6 * d), (int) (3 * d));
-        row.addView(button, lp);
+        lp.topMargin = Math.round(8 * d);
+        section.addView(button, lp);
+        LinearLayout.LayoutParams outer = new LinearLayout.LayoutParams(-1, -2);
+        outer.setMargins(
+                Math.round(6 * d), Math.round(6 * d), Math.round(6 * d), Math.round(3 * d));
+        row.addView(section, outer);
     }
 
     private static class SearchBar extends LinearLayout {
@@ -551,7 +617,7 @@ final class ReactionPicker {
     }
 
     private static void bindCell(FrameLayout cell, View view, Object owner, Catalog data, Item x) {
-        view.setOnClickListener(v -> open(owner, data, v, x));
+        view.setOnClickListener(v -> react(owner, data, v, x));
         view.setOnLongClickListener(
                 v -> {
                     toggle(v.getContext(), x);
@@ -589,19 +655,27 @@ final class ReactionPicker {
         toast(c, add ? "已加入收藏" : "已移除收藏");
     }
 
-    private static void open(Object owner, Catalog data, View view, Item item) {
+    private static void react(Object owner, Catalog data, View view, Item item) {
         try {
+            if (!view.isAttachedToWindow() || catalogs.get(owner) != data) return;
             Object cb = callback(owner);
             Activity host = activity((Context) getObjectField(cb, "a"));
             if (host == null) host = activity(view.getContext());
             if (host == null || host.isFinishing() || host.isDestroyed()) return;
             SearchBar bar = barFor(view);
             if (bar != null) bar.protectedUntil = 0;
-            Picker picker = new Picker(host, cb, getObjectField(cb, "b"), data);
-            picker.confirm(item);
+            if (item.type == 1) {
+                callMethod(cb, "a", item.type, item.code);
+                return;
+            }
+            Object record = getObjectField(cb, "b");
+            item.extended = !data.mapped.contains(item.id);
+            sendEmoji(host, record, item, !reacted(record, item.id));
+            Object popup = getObjectField(cb, "c");
+            if (popup != null && getObjectField(cb, "b") == record) callMethod(popup, "b");
         } catch (Throwable e) {
             log(e);
-            toast(view.getContext(), "打开回应失败");
+            toast(view.getContext(), "操作回应失败");
         }
     }
 
@@ -852,69 +926,6 @@ final class ReactionPicker {
                 for (int i = range[0]; i <= range[1]; i++)
                     if (valid(i) && !mapped.contains(i))
                         unicode.add(new Item(2, i, i, new String(Character.toChars(i))));
-        }
-    }
-
-    static class Picker {
-        final Activity c;
-        final Object callback, record;
-        final Set<Integer> mapped;
-
-        Picker(Activity activity, Object cb, Object message, Catalog catalog) {
-            c = activity;
-            callback = cb;
-            record = message;
-
-            mapped = catalog.mapped;
-        }
-
-        void confirm(Item x) {
-            String label =
-                    x.type == 1
-                            ? "QQ " + x.name + "  #" + x.id
-                            : x.name + "  U+" + Integer.toHexString(x.id).toUpperCase(Locale.ROOT);
-            boolean remove;
-            try {
-                remove = x.type == 2 && reacted(record, x.id);
-            } catch (Throwable error) {
-                log(error);
-                toast(c, "读取回应状态失败");
-                return;
-            }
-            x.extended = x.type == 2 && !mapped.contains(x.id);
-            if (x.extended) label += "\n试用表情，QQ 可能不支持或不显示。";
-            new AlertDialog.Builder(c)
-                    .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
-                    .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton(
-                            remove ? "取消回应" : "回应",
-                            (d, w) -> {
-                                try {
-                                    if (c.isDestroyed() || c.isFinishing())
-                                        throw new IllegalStateException();
-                                    if (x.type == 2) {
-                                        if (reacted(record, x.id) != remove) {
-                                            toast(c, "回应状态已变化，请重新选择");
-                                            return;
-                                        }
-                                        sendEmoji(c, record, x, !remove);
-                                    } else {
-                                        callMethod(callback, "a", x.type, x.code);
-                                    }
-
-                                    if (x.type == 2) {
-                                        Object popup = getObjectField(callback, "c");
-                                        if (popup != null
-                                                && getObjectField(callback, "b") == record)
-                                            callMethod(popup, "b");
-                                    }
-                                } catch (Throwable e) {
-                                    log(e);
-                                    toast(c, "本地调用异常 · " + e.getClass().getSimpleName());
-                                }
-                            })
-                    .show();
         }
     }
 }
