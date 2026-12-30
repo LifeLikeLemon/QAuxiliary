@@ -32,7 +32,6 @@ import cc.ioctl.util.HookUtils
 import com.github.kyuubiran.ezxhelper.utils.isAbstract
 import io.github.duzhaokun123.hook.MessageCopyHook
 import io.github.duzhaokun123.hook.MessageTTSHook
-import io.github.lifelikelemon.hook.CustomEmojiReaction
 import io.github.qauxv.base.annotation.FunctionHookEntry
 import io.github.qauxv.hook.BasePersistBackgroundHook
 import io.github.qauxv.util.Initiator
@@ -67,7 +66,6 @@ object MenuBuilderHook : BasePersistBackgroundHook() {
         TranslateTextMsg,
         RecallMsgRecord,
         RepeatToImg,
-        CustomEmojiReaction,
     )
 
     override fun initOnce(): Boolean {

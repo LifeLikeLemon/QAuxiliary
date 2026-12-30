@@ -102,20 +102,92 @@ final class ReactionPicker {
         return false;
     }
 
-    static void open(Activity activity, Object msg) {
-        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        try {
-            Object record = callMethod(msg, "getMsgRecord");
-            ClassLoader l = msg.getClass().getClassLoader();
-            faces = findClass("com.tencent.mobileqq.emoticon.QQSysFaceUtil", l);
-            Class<?> cb = findClass(UI + "MorePanel$b", l);
-            // QQ 9.3.50 accepts a null popup and listener and dispatches to the chat activity.
-            Object callback = newInstance(cb, activity, record, null, null);
-            new Picker(activity, callback, record).show();
-        } catch (Throwable e) {
-            log(e);
-            toast(activity, "自选回应无法打开，请检查 QQ 版本");
+    private static Activity activity(Context context) {
+        for (int i = 0; context instanceof ContextWrapper && i < 16; i++) {
+            if (context instanceof Activity) return (Activity) context;
+            context = ((ContextWrapper) context).getBaseContext();
         }
+        return null;
+    }
+
+    // QQ may call dismiss() even if its own expandable view was never initialized.
+    // Keep the marker after closing until the same host panel next opens.
+    private static final Map<Object, java.lang.ref.WeakReference<Dialog>> replacements =
+            new WeakHashMap<>();
+
+    static void install(ClassLoader loader, java.util.function.BooleanSupplier enabled) {
+        Class<?> panel = findClass(UI + "MorePanel", loader);
+        Class<?> cb = findClass(UI + "MorePanel$b", loader);
+        faces = findClass("com.tencent.mobileqq.emoticon.QQSysFaceUtil", loader);
+        findAndHookMethod(
+                panel,
+                "isShowing",
+                new XC_MethodHook() {
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        java.lang.ref.WeakReference<Dialog> ref = replacements.get(p.thisObject);
+                        if (ref == null) return;
+                        Dialog current = ref.get();
+                        p.setResult(current != null && current.isShowing());
+                    }
+                });
+        findAndHookMethod(
+                panel,
+                "dismiss",
+                new XC_MethodHook() {
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        java.lang.ref.WeakReference<Dialog> ref = replacements.get(p.thisObject);
+                        if (ref == null) return;
+                        p.setResult(null);
+                        Dialog current = ref.get();
+                        if (current != null && current.isShowing()) current.dismiss();
+                    }
+                });
+        findAndHookMethod(
+                panel,
+                "a",
+                Context.class,
+                findClass("com.tencent.qqnt.kernel.nativeinterface.MsgRecord", loader),
+                View.class,
+                View.class,
+                String.class,
+                findClass("com.tencent.qqnt.aio.adapter.api.IAIOEmoReplyMorePanel$Source", loader),
+                int.class,
+                findClass("com.tencent.qqnt.aio.emoreply.j", loader),
+                new XC_MethodHook() {
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        java.lang.ref.WeakReference<Dialog> old = replacements.remove(p.thisObject);
+                        Dialog previous = old == null ? null : old.get();
+                        if (previous != null && previous.isShowing()) previous.dismiss();
+                        if (!enabled.getAsBoolean()
+                                || android.os.Looper.myLooper()
+                                        != android.os.Looper.getMainLooper()) return;
+                        Picker picker = null;
+                        try {
+                            Activity host = activity((Context) p.args[0]);
+                            for (int i = 2; host == null && i <= 3; i++) {
+                                if (p.args[i] instanceof View)
+                                    host = activity(((View) p.args[i]).getContext());
+                            }
+                            Object record = p.args[1];
+                            if (host == null
+                                    || host.isFinishing()
+                                    || host.isDestroyed()
+                                    || record == null) return;
+                            Object callback = newInstance(cb, host, record, null, p.args[7]);
+                            picker = new Picker(host, callback, record);
+                            picker.show();
+                            if (!picker.dialog.isShowing()) return;
+                            replacements.put(
+                                    p.thisObject, new java.lang.ref.WeakReference<>(picker.dialog));
+                            p.setResult(null);
+                        } catch (Throwable e) {
+                            if (picker != null
+                                    && picker.dialog != null
+                                    && picker.dialog.isShowing()) picker.dialog.dismiss();
+                            log(e);
+                        }
+                    }
+                });
     }
 
     static void log(Throwable t) {
@@ -160,8 +232,42 @@ final class ReactionPicker {
         int tab;
         EditText query;
         TextView status;
-        AlertDialog dialog;
-        Button[] buttons = new Button[3];
+        Dialog dialog;
+        TextView[] buttons = new TextView[3];
+        private int surface, inset, ink, muted, accent, selection;
+        private TextView clear;
+        private GridView grid;
+
+        private android.graphics.drawable.GradientDrawable background(int color, int radius) {
+            android.graphics.drawable.GradientDrawable shape =
+                    new android.graphics.drawable.GradientDrawable();
+            shape.setColor(color);
+            shape.setCornerRadius(dp(radius));
+            return shape;
+        }
+
+        private TextView text(String value, int size, int color) {
+            TextView t = new TextView(c);
+            t.setText(value);
+            t.setTextSize(size);
+            t.setTextColor(color);
+            t.setGravity(Gravity.CENTER);
+            t.setIncludeFontPadding(false);
+            return t;
+        }
+
+        private void colors() {
+            boolean dark =
+                    (c.getResources().getConfiguration().uiMode
+                                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                            == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            surface = dark ? 0xff191b20 : 0xffffffff;
+            inset = dark ? 0xff282b32 : 0xfff2f4f7;
+            ink = dark ? 0xfff1f3f7 : 0xff161922;
+            muted = dark ? 0xffadb3c0 : 0xff626c7b;
+            accent = dark ? 0xff6fc9ff : 0xff006db8;
+            selection = dark ? 0xff153a54 : 0xffe4f3ff;
+        }
 
         Picker(Activity activity, Object cb, Object record) {
             this.record = record;
@@ -223,57 +329,105 @@ final class ReactionPicker {
                 for (int i = range[0]; i <= range[1]; i++)
                     if (valid(i) && !mapped.contains(i))
                         unicode.add(new Item(2, i, i, new String(Character.toChars(i))));
+            colors();
+            dialog = new Dialog(c, android.R.style.Theme_Material_Light_Dialog_NoActionBar);
+            dialog.setCanceledOnTouchOutside(true);
+            Window window = dialog.getWindow();
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
+            window.setGravity(Gravity.BOTTOM);
+            window.setDimAmount(0.30f);
+            window.setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                            | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             LinearLayout box = new LinearLayout(c);
-            box.setOrientation(1);
-            box.setPadding(dp(14), dp(6), dp(14), dp(6));
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(12), dp(8), dp(12), dp(10));
+            android.graphics.drawable.GradientDrawable panel = background(surface, 0);
+            float r = dp(22);
+            panel.setCornerRadii(new float[] {r, r, r, r, 0, 0, 0, 0});
+            box.setBackground(panel);
             LinearLayout tabs = new LinearLayout(c);
-            box.addView(tabs);
+            tabs.setGravity(Gravity.CENTER_VERTICAL);
+            box.addView(tabs, new LinearLayout.LayoutParams(-1, dp(48)));
             for (int i = 0; i < 3; i++) {
-                final int k = i;
-                Button b = buttons[i] = new Button(c);
-                b.setAllCaps(false);
-                b.setText(new String[] {"QQ 黄豆", "Emoji", "收藏"}[i]);
-                tabs.addView(b, new LinearLayout.LayoutParams(0, dp(48), 1));
+                final int index = i;
+                TextView b = buttons[i] = text(new String[] {"QQ 表情", "Emoji", "收藏"}[i], 15, muted);
+                tabs.addView(b, new LinearLayout.LayoutParams(0, dp(40), 1));
                 b.setOnClickListener(
                         v -> {
-                            tab = k;
+                            tab = index;
                             query.setText("");
-                            refresh();
+                            grid.setSelection(0);
                         });
             }
+            TextView close = text("×", 25, muted);
+            close.setContentDescription("关闭自选回应");
+            close.setOnClickListener(v -> dialog.dismiss());
+            tabs.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            LinearLayout search = new LinearLayout(c);
+            search.setGravity(Gravity.CENTER_VERTICAL);
+            search.setBackground(background(inset, 12));
+            search.setPadding(dp(12), 0, dp(2), 0);
+            box.addView(search, new LinearLayout.LayoutParams(-1, dp(42)));
             query = new EditText(c);
+            query.setBackground(null);
+            query.setPadding(0, 0, 0, 0);
             query.setSingleLine();
-            query.setTextSize(15);
-            query.setHint("名称、QQ 编号或粘贴一个 Emoji");
-            box.addView(query);
+            query.setTextSize(14);
+            query.setTextColor(ink);
+            query.setHintTextColor(muted);
+            query.setHint("搜索名称、编号或粘贴 Emoji");
+            query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+            search.addView(query, new LinearLayout.LayoutParams(0, -1, 1));
+            clear = text("×", 22, muted);
+            clear.setContentDescription("清空搜索");
+            clear.setOnClickListener(v -> query.setText(""));
+            search.addView(clear, new LinearLayout.LayoutParams(dp(42), -1));
+            LinearLayout tools = new LinearLayout(c);
+            tools.setGravity(Gravity.CENTER_VERTICAL);
+            status = text("", 12, muted);
+            status.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            status.setPadding(dp(5), 0, 0, 0);
+            tools.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
             experimental = new CheckBox(c);
-            experimental.setText("显示其他 Emoji（试用）");
-            experimental.setChecked(mapped.isEmpty());
-            experimental.setOnCheckedChangeListener((b, checked) -> refresh());
-            box.addView(experimental);
-            status = new TextView(c);
-            status.setPadding(0, dp(5), 0, dp(6));
-            box.addView(status);
-            GridView grid = new GridView(c);
-            grid.setNumColumns(4);
+            experimental.setText("更多 Emoji");
+            experimental.setTextSize(13);
+            experimental.setTextColor(ink);
+            experimental.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
+            experimental.setChecked(prefs.getBoolean("more", mapped.isEmpty()));
+            experimental.setOnCheckedChangeListener(
+                    (b, checked) -> {
+                        prefs.edit().putBoolean("more", checked).apply();
+                        refresh();
+                        grid.setSelection(0);
+                    });
+            tools.addView(experimental, new LinearLayout.LayoutParams(-2, dp(42)));
+            box.addView(tools, new LinearLayout.LayoutParams(-1, dp(42)));
+            grid = new GridView(c);
+            grid.setNumColumns(GridView.AUTO_FIT);
+            grid.setColumnWidth(dp(48));
+            grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+            grid.setSelector(new android.graphics.drawable.ColorDrawable(0));
+            grid.setVerticalSpacing(dp(3));
+            grid.setHorizontalSpacing(dp(2));
             grid.setAdapter(this);
-            grid.setVerticalSpacing(dp(4));
-            box.addView(
-                    grid,
-                    new LinearLayout.LayoutParams(
-                            -1,
-                            Math.min(
-                                    dp(350),
-                                    c.getResources().getDisplayMetrics().heightPixels / 2)));
+            box.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
             grid.setOnItemLongClickListener(
                     (p, v, i, id) -> {
-                        String k = rows.get(i).key;
-                        if (!stars.remove(k)) stars.add(k);
+                        if (i >= rows.size()) return true;
+                        String key = rows.get(i).key;
+                        boolean add = !stars.remove(key);
+                        if (add) stars.add(key);
                         prefs.edit().putString("stars", TextUtils.join(",", stars)).apply();
+                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                         refresh();
+                        status.setText(add ? "已加入收藏" : "已从收藏移除");
                         return true;
                     });
-            grid.setOnItemClickListener((p, v, i, id) -> confirm(rows.get(i)));
+            grid.setOnItemClickListener(
+                    (p, v, i, id) -> {
+                        if (i < rows.size()) confirm(rows.get(i));
+                    });
             query.addTextChangedListener(
                     new TextWatcher() {
                         public void beforeTextChanged(CharSequence s, int a, int b, int d) {}
@@ -286,48 +440,55 @@ final class ReactionPicker {
                         }
                     });
             refresh();
-            dialog =
-                    new AlertDialog.Builder(c)
-                            .setTitle("自选回应")
-                            .setView(box)
-                            .setNegativeButton("关闭", null)
-                            .create();
-            dialog.getWindow()
-                    .setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            int h = c.getResources().getDisplayMetrics().heightPixels;
+            int width = Math.min(dp(560), c.getResources().getDisplayMetrics().widthPixels);
+            int height = Math.min(dp(530), Math.min(h - dp(18), Math.max(dp(324), h * 61 / 100)));
+            dialog.setContentView(box, new ViewGroup.LayoutParams(-1, -1));
+            window.setLayout(width, height);
             dialog.show();
         }
 
         void refresh() {
             rows.clear();
-            experimental.setVisibility(tab == 1 ? View.VISIBLE : View.GONE);
             String s = query.getText().toString().trim().replace("\uFE0F", "");
-            for (int i = 0; i < 3; i++) buttons[i].setAlpha(tab == i ? 1f : 0.6f);
+            clear.setVisibility(s.isEmpty() ? View.GONE : View.VISIBLE);
+            experimental.setVisibility(tab == 1 && s.isEmpty() ? View.VISIBLE : View.GONE);
+            for (int i = 0; i < 3; i++) {
+                boolean active = tab == i;
+                buttons[i].setSelected(active);
+                buttons[i].setBackground(active ? background(selection, 12) : null);
+                buttons[i].setTextColor(active ? accent : muted);
+                buttons[i].setTypeface(null, active ? 1 : 0);
+            }
             if (!s.isEmpty() && valid(s.codePointAt(0))) {
                 if (s.codePointCount(0, s.length()) == 1) {
                     int cp = s.codePointAt(0);
                     rows.add(new Item(2, cp, cp, s));
                 }
+            } else if (s.isEmpty() && tab == 2) {
+                Map<String, Item> index = new HashMap<>();
+                for (Item x : qq) index.put(x.key, x);
+                for (Item x : unicode) index.put(x.key, x);
+                for (String key : stars) if (index.containsKey(key)) rows.add(index.get(key));
+                Collections.reverse(rows);
             } else {
-                if (tab != 1)
+                if (tab == 0 || !s.isEmpty())
                     for (Item x : qq)
-                        if ((tab != 2 || stars.contains(x.key))
-                                && (x.name.contains(s) || ("" + x.id).equals(s))) rows.add(x);
-                if (tab != 0)
-                    for (Item x : unicode)
-                        if ((tab != 2 || stars.contains(x.key))
-                                && (tab != 1
-                                        || experimental.isChecked()
-                                        || mapped.contains(x.id)
-                                        || !s.isEmpty())
-                                && (s.isEmpty()
-                                        || Integer.toHexString(x.id)
-                                                .equalsIgnoreCase(s.replaceFirst("(?i)^U\\+", ""))))
-                            rows.add(x);
+                        if (x.name.contains(s) || Integer.toString(x.id).equals(s)) rows.add(x);
+                if (tab == 1 || !s.isEmpty()) {
+                    String hex = s.replaceFirst("(?i)^U\\+", "");
+                    for (Item x : unicode) {
+                        if (s.isEmpty()
+                                ? (experimental.isChecked() || mapped.contains(x.id))
+                                : Integer.toHexString(x.id).equalsIgnoreCase(hex)
+                                        || Integer.toString(x.id).equals(s)) rows.add(x);
+                    }
+                }
             }
-            status.setText(
-                    rows.size() > 0
-                            ? rows.size() + " 个 · 点按确认回应，长按收藏或移除"
-                            : tab == 2 && s.isEmpty() ? "在黄豆或 Emoji 页长按即可收藏" : "无匹配项，暂不支持组合 Emoji");
+            if (rows.isEmpty()) {
+                status.setText(s.isEmpty() ? "长按表情加入收藏" : "没有匹配项，请尝试名称、编号或单个 Emoji");
+            } else if (!s.isEmpty()) status.setText("搜索结果 · " + rows.size());
+            else status.setText(tab == 2 ? "长按移除收藏" : "长按收藏 · " + rows.size());
             notifyDataSetChanged();
         }
 
@@ -345,22 +506,36 @@ final class ReactionPicker {
 
         public View getView(int i, View old, ViewGroup parent) {
             Item x = rows.get(i);
-            TextView t = old instanceof TextView ? (TextView) old : new TextView(c);
-            t.setGravity(Gravity.CENTER);
-            t.setHeight(dp(68));
-            t.setTextSize(x.type == 1 ? 12 : 26);
+            TextView t = old instanceof TextView ? (TextView) old : text("", 26, ink);
+            t.setHeight(dp(49));
             t.setMaxLines(2);
             t.setEllipsize(TextUtils.TruncateAt.END);
-            t.setBackgroundColor(stars.contains(x.key) ? 0x324096ff : 0);
+            boolean star = stars.contains(x.key);
+            int base = star && tab != 2 ? selection : 0;
+            t.setBackground(
+                    new android.graphics.drawable.RippleDrawable(
+                            android.content.res.ColorStateList.valueOf(0x442aafff),
+                            background(base, 12),
+                            background(0xffffffff, 12)));
             Drawable d = null;
             if (x.type == 1)
                 try {
                     d = (Drawable) callStaticMethod(faces, "getFaceDrawable", x.code);
-                    if (d != null) d.setBounds(0, 0, dp(30), dp(30));
+                    if (d != null) {
+                        if (d.getConstantState() != null)
+                            d = d.getConstantState().newDrawable(c.getResources()).mutate();
+                        d.setBounds(0, 0, dp(32), dp(32));
+                    }
                 } catch (Throwable ignored) {
                 }
+            String name = x.name.isEmpty() ? "#" + x.id : x.name;
+            t.setContentDescription(name + (star ? "，已收藏" : ""));
+            t.setTextSize(x.type == 1 ? 11 : 26);
+            t.setText(d == null ? name : "");
+            int top = d == null ? 0 : (dp(49) - dp(32)) / 2;
+            t.setPadding(0, top, 0, 0);
+            t.setGravity(d == null ? Gravity.CENTER : Gravity.CENTER_HORIZONTAL | Gravity.TOP);
             t.setCompoundDrawables(null, d, null, null);
-            t.setText(x.name.isEmpty() ? "#" + x.id : x.name);
             return t;
         }
 
@@ -378,32 +553,39 @@ final class ReactionPicker {
                 return;
             }
             if (x.type == 2 && !mapped.contains(x.id)) label += "\n试用表情，QQ 可能不支持或不显示。";
-            new AlertDialog.Builder(c)
-                    .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
-                    .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton(
-                            remove ? "取消回应" : "回应",
-                            (d, w) -> {
-                                try {
-                                    if (c.isDestroyed() || c.isFinishing())
-                                        throw new IllegalStateException();
-                                    if (x.type == 2) {
-                                        if (reacted(record, x.id) != remove) {
-                                            toast(c, "回应状态已变化，请重新选择");
-                                            return;
+            AlertDialog confirmation =
+                    new AlertDialog.Builder(c)
+                            .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
+                            .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton(
+                                    remove ? "取消回应" : "回应",
+                                    (d, w) -> {
+                                        try {
+                                            if (!dialog.isShowing()
+                                                    || c.isDestroyed()
+                                                    || c.isFinishing())
+                                                throw new IllegalStateException();
+                                            if (x.type == 2) {
+                                                if (reacted(record, x.id) != remove) {
+                                                    toast(c, "回应状态已变化，请重新选择");
+                                                    return;
+                                                }
+                                                sendEmoji(c, record, x, !remove);
+                                            } else {
+                                                callMethod(callback, "a", x.type, x.code);
+                                            }
+                                            dialog.dismiss();
+                                        } catch (Throwable e) {
+                                            log(e);
+                                            toast(c, "本地调用异常 · " + e.getClass().getSimpleName());
                                         }
-                                        sendEmoji(c, record, x, !remove);
-                                    } else {
-                                        callMethod(callback, "a", x.type, x.code);
-                                    }
-                                    dialog.dismiss();
-                                } catch (Throwable e) {
-                                    log(e);
-                                    toast(c, "本地调用异常 · " + e.getClass().getSimpleName());
-                                }
-                            })
-                    .show();
+                                    })
+                            .show();
+            dialog.setOnDismissListener(
+                    ignored -> {
+                        if (confirmation.isShowing()) confirmation.dismiss();
+                    });
         }
     }
 }
