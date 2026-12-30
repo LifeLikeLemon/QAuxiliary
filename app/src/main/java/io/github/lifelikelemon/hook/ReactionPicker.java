@@ -34,75 +34,72 @@ import android.widget.*;
 
 import io.github.qauxv.util.xpcompat.*;
 
-import java.lang.reflect.Method;
 import java.util.*;
 
 final class ReactionPicker {
     static final String UI = "com.tencent.qqnt.aio.menu.emoreply.ui.AIOEmoReply";
     static Class<?> faces;
-    static Object emoji;
-    static final ThreadLocal<Integer> selected = new ThreadLocal<>();
-    static volatile Pending pending;
 
-    static class Pending {
-        final java.lang.ref.WeakReference<Object> record;
-        final int cp;
-        final long until = android.os.SystemClock.elapsedRealtime() + 4000;
-
-        Pending(Object m, int id) {
-            record = new java.lang.ref.WeakReference<>(m);
-            cp = id;
-        }
+    // QQ's reaction API takes the decimal Unicode code point, not the gallery index.
+    static void sendEmoji(Activity activity, Object record, Item item, boolean add)
+            throws Exception {
+        ClassLoader loader = record.getClass().getClassLoader();
+        Class<?> api = findClass("com.tencent.qqnt.aio.adapter.api.IAIOEmoReplyApi", loader);
+        Class<?> callback =
+                findClass(
+                        "com.tencent.qqnt.kernel.nativeinterface.ISetMsgEmojiLikesCallback",
+                        loader);
+        Class<?> route = findClass("com.tencent.mobileqq.qroute.QRoute", loader);
+        Object service = route.getMethod("api", Class.class).invoke(null, api);
+        Context app = activity.getApplicationContext();
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        java.util.concurrent.atomic.AtomicBoolean done =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable timeout =
+                () -> {
+                    if (!done.get()) toast(app, "未收到 QQ 回调，请先检查原消息");
+                };
+        Object listener =
+                java.lang.reflect.Proxy.newProxyInstance(
+                        callback.getClassLoader(),
+                        new Class<?>[] {callback},
+                        (proxy, method, args) -> {
+                            switch (method.getName()) {
+                                case "equals":
+                                    return proxy == args[0];
+                                case "hashCode":
+                                    return System.identityHashCode(proxy);
+                                case "toString":
+                                    return "EmojiReactionCallback";
+                                case "onSetMsgEmojiLikes":
+                                    if (!done.compareAndSet(false, true)) return null;
+                                    main.removeCallbacks(timeout);
+                                    int result = (int) args[0];
+                                    String text =
+                                            result == 0
+                                                    ? (add ? "QQ 已接受回应" : "QQ 已接受取消回应")
+                                                    : "QQ 返回错误码 " + result;
+                                    main.post(() -> toast(app, item.name + " · " + text));
+                                    break;
+                            }
+                            return null;
+                        });
+        Class<?> message = findClass("com.tencent.qqnt.kernel.nativeinterface.MsgRecord", loader);
+        api.getMethod("setEmojiLikes", message, String.class, int.class, boolean.class, callback)
+                .invoke(service, record, Integer.toString(item.id), 2, add, listener);
+        if (!done.get()) main.postDelayed(timeout, 12000);
     }
 
-    static void installConversion(ClassLoader l) {
-        // Only the same message, same emoji and same reaction callback may use a raw Unicode ID.
-        Class<?> adapter =
-                findClass(
-                        "com.tencent.mobileqq.aio.msglist.holder.component.msgtail.ui.AIOEmoReplyAdapter",
-                        l);
-        for (Method method : adapter.getDeclaredMethods()) {
-            if (!method.getName().equals("X")
-                    || method.getParameterTypes().length != 3
-                    || method.getReturnType() != boolean.class) continue;
-            XposedBridge.hookMethod(
-                    method,
-                    new XC_MethodHook() {
-                        protected void beforeHookedMethod(MethodHookParam m) {
-                            Pending p = pending;
-                            if (p == null || android.os.SystemClock.elapsedRealtime() > p.until)
-                                return;
-                            Object b = m.args[0], msg = p.record.get();
-                            if (msg != null
-                                    && callMethod(b, "e") == msg
-                                    && (int) callMethod(b, "c") == p.cp
-                                    && (int) callMethod(b, "d") == 2) {
-                                pending = null;
-                                selected.set(p.cp);
-                            }
-                        }
-
-                        protected void afterHookedMethod(MethodHookParam m) {
-                            selected.remove();
-                        }
-                    });
-        }
-        findAndHookMethod(
-                "com.tencent.qqnt.emotion.api.impl.AIOEmoticonApiImpl",
-                l,
-                "convertToServer",
-                int.class,
-                int.class,
-                new XC_MethodHook() {
-                    protected void afterHookedMethod(MethodHookParam m) {
-                        Integer cp = selected.get();
-                        if (cp != null
-                                && cp.equals(m.args[0])
-                                && (int) m.args[1] == 2
-                                && !m.hasThrowable()
-                                && (int) m.getResult() < 0) m.setResult(cp);
-                    }
-                });
+    static boolean reacted(Object record, int id) {
+        Object list = getObjectField(record, "emojiLikesList");
+        if (list instanceof List)
+            for (Object entry : (List<?>) list) {
+                if (entry != null
+                        && ((Number) callMethod(entry, "getEmojiType")).intValue() == 2
+                        && Integer.toString(id).equals(callMethod(entry, "getEmojiId")))
+                    return (boolean) callMethod(entry, "getIsClicked");
+            }
+        return false;
     }
 
     static void open(Activity activity, Object msg) {
@@ -114,7 +111,7 @@ final class ReactionPicker {
             Class<?> cb = findClass(UI + "MorePanel$b", l);
             // QQ 9.3.50 accepts a null popup and listener and dispatches to the chat activity.
             Object callback = newInstance(cb, activity, record, null, null);
-            new Picker(activity, callback).show();
+            new Picker(activity, callback, record).show();
         } catch (Throwable e) {
             log(e);
             toast(activity, "自选回应无法打开，请检查 QQ 版本");
@@ -151,7 +148,9 @@ final class ReactionPicker {
     }
 
     static class Picker extends BaseAdapter {
-        final Object callback;
+        final Object callback, record;
+        final Set<Integer> mapped = new LinkedHashSet<>();
+        CheckBox experimental;
         final Activity c;
         final SharedPreferences prefs;
         final ArrayList<Item> qq = new ArrayList<>(),
@@ -164,7 +163,8 @@ final class ReactionPicker {
         AlertDialog dialog;
         Button[] buttons = new Button[3];
 
-        Picker(Activity activity, Object cb) {
+        Picker(Activity activity, Object cb, Object record) {
+            this.record = record;
             callback = cb;
             c = activity;
             prefs = c.getSharedPreferences("qauxv_custom_reactions", 0);
@@ -197,6 +197,21 @@ final class ReactionPicker {
                     qq.add(new Item(1, id, code, s == null ? "" : s.replaceFirst("^/", "")));
                 } catch (Throwable ignored) {
                 }
+            try {
+                Class<?> constants =
+                        findClass(
+                                "com.tencent.mobileqq.text.EmotcationConstants",
+                                faces.getClassLoader());
+                int[] table = (int[]) getStaticObjectField(constants, "EMOJI_CODES");
+                int count = getStaticIntField(constants, "VALID_EMOJI_COUNT");
+                for (int i = 0; i < Math.min(count, table.length); i++) {
+                    int cp = table[i];
+                    if (valid(cp) && mapped.add(cp))
+                        unicode.add(new Item(2, cp, cp, new String(Character.toChars(cp))));
+                }
+            } catch (Throwable e) {
+                log(e);
+            }
             for (int[] range :
                     new int[][] {
                         {0x1f600, 0x1f64f},
@@ -206,7 +221,8 @@ final class ReactionPicker {
                         {0x80, 0x32ff}
                     })
                 for (int i = range[0]; i <= range[1]; i++)
-                    if (valid(i)) unicode.add(new Item(2, i, i, new String(Character.toChars(i))));
+                    if (valid(i) && !mapped.contains(i))
+                        unicode.add(new Item(2, i, i, new String(Character.toChars(i))));
             LinearLayout box = new LinearLayout(c);
             box.setOrientation(1);
             box.setPadding(dp(14), dp(6), dp(14), dp(6));
@@ -230,6 +246,11 @@ final class ReactionPicker {
             query.setTextSize(15);
             query.setHint("名称、QQ 编号或粘贴一个 Emoji");
             box.addView(query);
+            experimental = new CheckBox(c);
+            experimental.setText("显示其他 Emoji（试用）");
+            experimental.setChecked(mapped.isEmpty());
+            experimental.setOnCheckedChangeListener((b, checked) -> refresh());
+            box.addView(experimental);
             status = new TextView(c);
             status.setPadding(0, dp(5), 0, dp(6));
             box.addView(status);
@@ -278,6 +299,7 @@ final class ReactionPicker {
 
         void refresh() {
             rows.clear();
+            experimental.setVisibility(tab == 1 ? View.VISIBLE : View.GONE);
             String s = query.getText().toString().trim().replace("\uFE0F", "");
             for (int i = 0; i < 3; i++) buttons[i].setAlpha(tab == i ? 1f : 0.6f);
             if (!s.isEmpty() && valid(s.codePointAt(0))) {
@@ -293,6 +315,10 @@ final class ReactionPicker {
                 if (tab != 0)
                     for (Item x : unicode)
                         if ((tab != 2 || stars.contains(x.key))
+                                && (tab != 1
+                                        || experimental.isChecked()
+                                        || mapped.contains(x.id)
+                                        || !s.isEmpty())
                                 && (s.isEmpty()
                                         || Integer.toHexString(x.id)
                                                 .equalsIgnoreCase(s.replaceFirst("(?i)^U\\+", ""))))
@@ -343,43 +369,38 @@ final class ReactionPicker {
                     x.type == 1
                             ? "QQ " + x.name + "  #" + x.id
                             : x.name + "  U+" + Integer.toHexString(x.id).toUpperCase(Locale.ROOT);
+            boolean remove;
+            try {
+                remove = x.type == 2 && reacted(record, x.id);
+            } catch (Throwable error) {
+                log(error);
+                toast(c, "读取回应状态失败");
+                return;
+            }
+            if (x.type == 2 && !mapped.contains(x.id)) label += "\n试用表情，QQ 可能不支持或不显示。";
             new AlertDialog.Builder(c)
-                    .setTitle("用这个表情回应？")
+                    .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
                     .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
                     .setNegativeButton("取消", null)
                     .setPositiveButton(
-                            "回应",
+                            remove ? "取消回应" : "回应",
                             (d, w) -> {
                                 try {
                                     if (c.isDestroyed() || c.isFinishing())
                                         throw new IllegalStateException();
-                                    int code = x.code;
                                     if (x.type == 2) {
-                                        if (emoji == null)
-                                            emoji =
-                                                    callMethod(
-                                                            callStaticMethod(
-                                                                    findClass(
-                                                                            "com.tencent.mobileqq.emoticon.QQSysAndEmojiResMgr",
-                                                                            faces.getClassLoader()),
-                                                                    "getInstance"),
-                                                            "getResImpl",
-                                                            2);
-                                        code = (int) callMethod(emoji, "getLocalId", x.id);
-                                        int mapped = (int) callMethod(emoji, "getServerId", code);
-                                        if (mapped != x.id) {
-                                            if (mapped >= 0 || code != x.id)
-                                                throw new IllegalStateException();
-                                            pending =
-                                                    new Pending(
-                                                            getObjectField(callback, "b"), x.id);
+                                        if (reacted(record, x.id) != remove) {
+                                            toast(c, "回应状态已变化，请重新选择");
+                                            return;
                                         }
+                                        sendEmoji(c, record, x, !remove);
+                                    } else {
+                                        callMethod(callback, "a", x.type, x.code);
                                     }
                                     dialog.dismiss();
-                                    callMethod(callback, "a", x.type, code);
                                 } catch (Throwable e) {
                                     log(e);
-                                    toast(c, "回应未确认，请检查原消息和 QQ 版本");
+                                    toast(c, "本地调用异常 · " + e.getClass().getSimpleName());
                                 }
                             })
                     .show();

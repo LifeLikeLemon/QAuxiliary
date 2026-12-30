@@ -31,11 +31,11 @@ import io.github.qauxv.base.annotation.UiItemAgentEntry
 import io.github.qauxv.dsl.FunctionEntryRouter
 import io.github.qauxv.hook.CommonSwitchFunctionHook
 import io.github.qauxv.util.CustomMenu
-import io.github.qauxv.util.Initiator
 import io.github.qauxv.util.QQVersion
 import io.github.qauxv.util.dexkit.AbstractQQCustomMenuItem
 import io.github.qauxv.util.requireRangeQQVersion
 import io.github.qauxv.util.xpcompat.XC_MethodHook
+import io.github.qauxv.util.xpcompat.XposedHelpers
 
 @FunctionHookEntry
 @UiItemAgentEntry
@@ -54,27 +54,23 @@ object CustomEmojiReaction : CommonSwitchFunctionHook(
         ComponentType.TYPE_MARKET_FACE, ComponentType.TYPE_PTT, ComponentType.TYPE_ANI_STICKER,
     )
 
-    override fun initOnce(): Boolean {
-        ReactionPicker.installConversion(Initiator.getHostClassLoader())
-        return true
-    }
+    private const val MENU_TAG = "io.github.lifelikelemon.hook.CustomEmojiReaction"
+
+    override fun initOnce() = true
 
     override fun onGetMenuNt(msg: Any, componentType: String, param: XC_MethodHook.MethodHookParam) {
         if (!isEnabled || !isAvailable) return
         val items = param.result as? List<*> ?: return
-        if (items.isEmpty() || items is ReactionMenu) return
+        // A parent component may copy the list before the next menu callback.
+        if (items.isEmpty() || items.any {
+                it != null && XposedHelpers.getAdditionalInstanceField(it, MENU_TAG) == true
+            }) return
         val item = CustomMenu.createItemIconNt(
             msg, "自选回应", R.drawable.ic_item_reaction, R.id.item_custom_emoji_reaction
         ) {
             ReactionPicker.open(ContextUtils.getCurrentActivity(), msg)
         }
-        param.result = ReactionMenu(item, items)
-    }
-
-    private class ReactionMenu(item: Any, items: List<*>) : ArrayList<Any?>(items.size + 1) {
-        init {
-            add(item)
-            addAll(items)
-        }
+        XposedHelpers.setAdditionalInstanceField(item, MENU_TAG, true)
+        param.result = listOf(item) + items
     }
 }
