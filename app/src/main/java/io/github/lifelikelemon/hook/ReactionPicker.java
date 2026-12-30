@@ -247,6 +247,9 @@ final class ReactionPicker {
         try {
             Class<?> recent = findClass("com.tencent.qqnt.aio.emoReply.c", loader);
             Class<?> constants = findClass("com.tencent.mobileqq.text.EmotcationConstants", loader);
+            Class<?> row =
+                    findClass("com.tencent.qqnt.emotion.info.SystemAndEmojiEmotionInfo", loader);
+            installPreviewIcons(loader, context, row, enabled);
             findAndHookMethod(
                     recent,
                     "c",
@@ -263,15 +266,33 @@ final class ReactionPicker {
                                 int limit = (Integer) p.args[0];
                                 if (limit <= 0) return;
                                 int count = getStaticIntField(constants, "VALID_EMOJI_COUNT");
+                                int[] codes =
+                                        (int[]) getStaticObjectField(constants, "EMOJI_CODES");
                                 List<Object> out = new ArrayList<>();
                                 Set<String> seen = new HashSet<>();
-                                appendPreview(out, original, limit, count, seen);
-                                if (out.size() >= limit) return;
-                                // b() returns the full recent list followed by QQ defaults. Never
-                                // edit it.
-                                List<?> all = (List<?>) callMethod(p.thisObject, "b", p.args[1]);
-                                appendPreview(out, all, limit, count, seen);
-                                if (!out.isEmpty()) p.setResult(out);
+                                List<?> all = null;
+                                if (!confirmed.isEmpty()) {
+                                    all = (List<?>) callMethod(p.thisObject, "b", p.args[1]);
+                                    Set<Integer> known = new HashSet<>();
+                                    for (Object entry : all)
+                                        if ((int) callMethod(entry, "c") == 2)
+                                            known.add(
+                                                    previewCode(
+                                                            (int) callMethod(entry, "getCode"),
+                                                            codes));
+                                    for (int cp : confirmed) {
+                                        if (out.size() >= limit) break;
+                                        if (!known.contains(cp) && seen.add("2-" + cp))
+                                            out.add(previewRow(row, cp));
+                                    }
+                                }
+                                appendPreview(out, original, limit, count, codes, seen, row);
+                                if (out.size() < limit) {
+                                    if (all == null)
+                                        all = (List<?>) callMethod(p.thisObject, "b", p.args[1]);
+                                    appendPreview(out, all, limit, count, codes, seen, row);
+                                }
+                                if (!out.isEmpty() && !out.equals(original)) p.setResult(out);
                             } catch (Throwable e) {
                                 log(e);
                             }
@@ -282,23 +303,125 @@ final class ReactionPicker {
         }
     }
 
-    // Both native menu layouts drop null drawables after truncating the list.
-    // Keep QQ's original objects and click handlers for every visible shortcut.
+    // Only mark new objects made for the quick menu. Never mutate QQ's history.
+    static final Map<Object, Item> previewItems = Collections.synchronizedMap(new WeakHashMap<>());
+
+    static Object previewRow(Class<?> row, int cp) {
+        String glyph = new String(Character.toChars(cp));
+        Object entry = newInstance(row, 2, cp, glyph);
+        Item item = new Item(2, cp, cp, glyph);
+        item.extended = true;
+        previewItems.put(entry, item);
+        return entry;
+    }
+
+    static int previewCode(int code, int[] codes) {
+        return code >= 0 && code < codes.length ? codes[code] : code;
+    }
+
     static void appendPreview(
-            List<Object> out, List<?> candidates, int limit, int count, Set<String> seen) {
+            List<Object> out,
+            List<?> candidates,
+            int limit,
+            int count,
+            int[] codes,
+            Set<String> seen,
+            Class<?> row) {
         for (Object entry : candidates) {
             if (out.size() >= limit) break;
             if (entry == null) continue;
             try {
-                int type = (Integer) callMethod(entry, "c");
-                int code = (Integer) callMethod(entry, "getCode");
-                if (code < 0 || (type == 2 && code >= count) || !seen.add(type + "-" + code))
-                    continue;
-                if (callMethod(entry, "a") != null) out.add(entry);
+                int type = (int) callMethod(entry, "c"), code = (int) callMethod(entry, "getCode");
+                if (code < 0) continue;
+                int id = type == 2 ? previewCode(code, codes) : code;
+                String key = type + "-" + id;
+                if (seen.contains(key)) continue;
+                if (type == 2 && (code >= count || callMethod(entry, "a") == null)) {
+                    if (!valid(id)) continue;
+                    entry = previewRow(row, id);
+                } else if (type != 2 && callMethod(entry, "a") == null) continue;
+                out.add(entry);
+                seen.add(key);
             } catch (Throwable ignored) {
-                // A stale recent can reference a resource QQ no longer has.
+                // Skip stale resource references.
             }
         }
+    }
+
+    static Drawable previewIcon(Context context, String glyph) {
+        android.content.res.Resources res = context.getResources();
+        int side = Math.max(1, Math.round(32 * res.getDisplayMetrics().density));
+        android.graphics.Bitmap bitmap =
+                android.graphics.Bitmap.createBitmap(
+                        side, side, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        paint.setTextAlign(android.graphics.Paint.Align.CENTER);
+        paint.setTextSize(side * 0.82f);
+        if (!UCharacter.hasBinaryProperty(glyph.codePointAt(0), UProperty.EMOJI_PRESENTATION))
+            glyph += "\ufe0f";
+        float width = paint.measureText(glyph);
+        if (width > side) paint.setTextSize(paint.getTextSize() * side / width);
+        new android.graphics.Canvas(bitmap)
+                .drawText(glyph, side / 2f, (side - paint.ascent() - paint.descent()) / 2f, paint);
+        return new android.graphics.drawable.BitmapDrawable(res, bitmap);
+    }
+
+    static void installPreviewIcons(
+            ClassLoader loader,
+            Context context,
+            Class<?> row,
+            java.util.function.BooleanSupplier enabled) {
+        Class<?> menu = findClass("com.tencent.qqnt.aio.api.impl.EmotionMenusCreator", loader);
+        findAndHookMethod(
+                menu,
+                "b",
+                menu,
+                ImageView.class,
+                row,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        Item item = previewItems.get(p.args[2]);
+                        if (item == null) return;
+                        // A synthetic row must never enter QQ's local-index conversion.
+                        p.setResult(null);
+                        if (!enabled.getAsBoolean()) return;
+                        try {
+                            Object owner = p.args[0], msg = getObjectField(owner, "b");
+                            if (msg == null || (boolean) callMethod(owner, "m", msg)) return;
+                            Activity host = activity((Context) getObjectField(owner, "a"));
+                            if (host == null) host = activity(((View) p.args[1]).getContext());
+                            if (host == null || host.isFinishing() || host.isDestroyed()) return;
+                            Object record = callMethod(msg, "getMsgRecord");
+                            sendEmoji(host, record, item, !reacted(record, item.id));
+                        } catch (Throwable error) {
+                            log(error);
+                            toast(context, "操作回应失败");
+                        }
+                    }
+                });
+        findAndHookMethod(
+                findClass("com.tencent.qqnt.emotion.data.b$a", loader),
+                "b",
+                row,
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        Item item = previewItems.get(p.args[0]);
+                        if (item != null) p.setResult(item.name);
+                    }
+                });
+        findAndHookMethod(
+                row,
+                "a",
+                new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        Item item = previewItems.get(p.thisObject);
+                        if (item != null) p.setResult(previewIcon(context, item.name));
+                    }
+                });
     }
 
     // Only ignore QQ's automatic menu collapse during the IME handoff for this popup.
