@@ -34,7 +34,7 @@ import io.github.qauxv.util.requireRangeQQVersion
 @UiItemAgentEntry
 object CustomEmojiReaction : CommonSwitchFunctionHook() {
     override val name = "自选表情回应"
-    override val description = "替换聊天里的更多表情回应面板，支持搜索和长按收藏，保留快捷回应栏"
+    override val description = "扩充原生更多表情回应列表，点分组标题搜索，长按扩展表情收藏"
     override val uiItemLocation = FunctionEntryRouter.Locations.Auxiliary.MESSAGE_CATEGORY
     override val isAvailable = requireRangeQQVersion(QQVersion.QQ_9_3_50, QQVersion.QQ_9_3_50)
 
