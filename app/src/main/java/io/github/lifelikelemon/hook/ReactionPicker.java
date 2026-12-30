@@ -39,6 +39,14 @@ import java.util.*;
 final class ReactionPicker {
     static final String UI = "com.tencent.qqnt.aio.menu.emoreply.ui.AIOEmoReply";
     static Class<?> faces;
+    // Session-only fallback for successful Unicode reactions that QQ drops from its catalog.
+    static final List<Integer> confirmed = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    static void remember(int cp) {
+        confirmed.remove(Integer.valueOf(cp));
+        confirmed.add(0, cp);
+        if (confirmed.size() > 8) confirmed.remove(confirmed.size() - 1);
+    }
 
     // QQ's reaction API takes the decimal Unicode code point, not the gallery index.
     static void sendEmoji(Activity activity, Object record, Item item, boolean add)
@@ -79,7 +87,12 @@ final class ReactionPicker {
                                             result == 0
                                                     ? (add ? "QQ 已接受回应" : "QQ 已接受取消回应")
                                                     : "QQ 返回错误码 " + result;
-                                    main.post(() -> toast(app, item.name + " · " + text));
+                                    main.post(
+                                            () -> {
+                                                if (result == 0 && add && item.extended)
+                                                    remember(item.id);
+                                                toast(app, item.name + " · " + text);
+                                            });
                                     break;
                             }
                             return null;
@@ -137,6 +150,13 @@ final class ReactionPicker {
                             if (cellHolder.isInstance(holder)) {
                                 Object[] cells = (Object[]) getObjectField(holder, "r");
                                 int start = (int) p.args[1] * cells.length;
+                                LinearLayout row = (LinearLayout) getObjectField(holder, "p");
+                                View previous = row.findViewWithTag(SEARCH_TAG);
+                                if (previous != null) row.removeView(previous);
+                                if (data != null && start == data.searchAt) {
+                                    bindSearch(row, cells);
+                                    return;
+                                }
                                 for (int i = 0; i < cells.length; i++) {
                                     FrameLayout cell = (FrameLayout) cells[i];
                                     View old = cell.findViewWithTag(TAG);
@@ -198,6 +218,7 @@ final class ReactionPicker {
                         }
                     }
                 });
+        guardIme(loader);
         Class<?> recycler = findClass("androidx.recyclerview.widget.RecyclerView", loader);
         findAndHookMethod(
                 findClass(UI + "PopupWindow", loader),
@@ -215,7 +236,7 @@ final class ReactionPicker {
                                 if (!recycler.isInstance(list)) continue;
                                 Object owner = callMethod(list, "getAdapter");
                                 if (!adapter.isInstance(owner)) continue;
-                                SearchBar.attach(root, list, window, owner);
+                                SearchBar.attach(root, list, window, owner, p.thisObject);
                                 break;
                             }
                         } catch (Throwable e) {
@@ -223,6 +244,81 @@ final class ReactionPicker {
                         }
                     }
                 });
+    }
+
+    // Only ignore QQ's automatic menu collapse during the IME handoff for this popup.
+    // Android back/outside taps and other windows still dismiss normally.
+    static void guardIme(ClassLoader loader) {
+        XC_MethodHook guard =
+                new XC_MethodHook() {
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        SearchBar bar = active.get();
+                        if (bar == null || !bar.protecting()) return;
+                        Object wrapper = p.thisObject;
+                        if (wrapper.getClass().getName().equals(UI + "MorePanel"))
+                            wrapper = getObjectField(wrapper, "a");
+                        if (wrapper != bar.wrapper) return;
+                        p.setResult(null);
+                        XposedBridge.log(
+                                "CustomEmojiReaction: retained reaction panel during IME transition");
+                    }
+                };
+        findAndHookMethod(findClass(UI + "MorePanel", loader), "dismiss", guard);
+        findAndHookMethod(findClass(UI + "PopupWindow", loader), "b", guard);
+    }
+
+    static java.lang.ref.WeakReference<SearchBar> active = new java.lang.ref.WeakReference<>(null);
+    static final String SEARCH_TAG = TAG + ".search";
+
+    static SearchBar barFor(View v) {
+        ViewParent parent = v.getParent();
+        while (parent instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) parent;
+            for (int j = 0; j < g.getChildCount(); j++)
+                if (g.getChildAt(j) instanceof SearchBar) return (SearchBar) g.getChildAt(j);
+            parent = g.getParent();
+        }
+        return null;
+    }
+
+    static void bindSearch(LinearLayout row, Object[] cells) {
+        for (Object cell : cells) ((View) cell).setVisibility(View.GONE);
+        Context ctx = row.getContext();
+        float d = row.getResources().getDisplayMetrics().density;
+        boolean dark =
+                (row.getResources().getConfiguration().uiMode
+                                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                        == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        TextView button = new TextView(ctx);
+        button.setTag(SEARCH_TAG);
+        button.setText("搜索表情、编号或 Emoji");
+        button.setTextSize(14);
+        int color = dark ? 0xffcdd4df : 0xff505c6e;
+        button.setTextColor(color);
+        button.setGravity(Gravity.CENTER_VERTICAL);
+        button.setPadding((int) (10 * d), 0, 0, 0);
+        button.setSingleLine();
+        Drawable icon = ctx.getDrawable(android.R.drawable.ic_menu_search);
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setTint(color);
+            icon.setBounds(0, 0, (int) (22 * d), (int) (22 * d));
+            button.setCompoundDrawables(icon, null, null, null);
+            button.setCompoundDrawablePadding((int) (6 * d));
+        }
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(12 * d);
+        bg.setColor(dark ? 0xff33363d : 0xffeef1f6);
+        button.setBackground(bg);
+        button.setOnClickListener(
+                v -> {
+                    SearchBar bar = barFor(v);
+                    if (bar != null) bar.begin();
+                });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, (int) (46 * d));
+        lp.setMargins((int) (6 * d), (int) (3 * d), (int) (6 * d), (int) (3 * d));
+        row.addView(button, lp);
     }
 
     private static class SearchBar extends LinearLayout {
@@ -234,13 +330,24 @@ final class ReactionPicker {
         final EditText input;
         final TextView clear;
         boolean editing, detached;
+        Object wrapper;
+        long protectedUntil;
+
+        boolean protecting() {
+            return editing
+                    && !detached
+                    && window.isShowing()
+                    && android.os.SystemClock.uptimeMillis() < protectedUntil;
+        }
+
         final Runnable filter = () -> apply(true);
 
         int dp(int n) {
             return Math.round(n * getResources().getDisplayMetrics().density);
         }
 
-        static void attach(FrameLayout root, View list, PopupWindow window, Object owner) {
+        static void attach(
+                FrameLayout root, View list, PopupWindow window, Object owner, Object wrapper) {
             for (int i = root.getChildCount() - 1; i >= 0; i--) {
                 View child = root.getChildAt(i);
                 if (child instanceof SearchBar) {
@@ -252,8 +359,9 @@ final class ReactionPicker {
             SearchBar bar = new SearchBar(list, window, owner);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, bar.dp(46), Gravity.TOP);
             lp.setMargins(bar.dp(10), bar.dp(6), bar.dp(10), 0);
+            bar.wrapper = wrapper;
+            bar.setVisibility(GONE);
             root.addView(bar, lp);
-            bar.margin(bar.previousMargin + bar.dp(54));
         }
 
         void margin(int top) {
@@ -297,7 +405,7 @@ final class ReactionPicker {
             input.setTextColor(ink);
             input.setHintTextColor(sub);
             input.setHint("搜索表情、编号或 Emoji");
-            input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+            input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
             input.setFocusableInTouchMode(false);
             input.setFocusable(false);
             addView(input, new LayoutParams(0, -1, 1));
@@ -306,19 +414,24 @@ final class ReactionPicker {
             clear.setText("×");
             clear.setTextSize(23);
             clear.setTextColor(sub);
-            clear.setContentDescription("清空搜索");
-            clear.setVisibility(GONE);
+            clear.setContentDescription("结束搜索");
+            clear.setVisibility(VISIBLE);
             addView(clear, new LayoutParams(dp(44), -1));
             clear.setOnClickListener(
                     v -> {
-                        input.setText("");
-                        begin();
+                        finishInput();
                     });
             setOnClickListener(v -> begin());
             input.setOnClickListener(v -> begin());
             input.setOnEditorActionListener(
                     (v, id, event) -> {
-                        finishInput();
+                        protectedUntil = android.os.SystemClock.uptimeMillis() + 900;
+                        android.view.inputmethod.InputMethodManager ime =
+                                getContext()
+                                        .getSystemService(
+                                                android.view.inputmethod.InputMethodManager.class);
+                        if (ime != null) ime.hideSoftInputFromWindow(input.getWindowToken(), 0);
+                        apply(true);
                         return true;
                     });
             input.addTextChangedListener(
@@ -328,7 +441,7 @@ final class ReactionPicker {
                         public void onTextChanged(CharSequence s, int a, int b, int d) {}
 
                         public void afterTextChanged(Editable s) {
-                            clear.setVisibility(s.length() == 0 ? GONE : VISIBLE);
+
                             removeCallbacks(filter);
                             postDelayed(filter, 55);
                         }
@@ -337,8 +450,13 @@ final class ReactionPicker {
 
         void begin() {
             if (detached || !window.isShowing()) return;
+            protectedUntil = android.os.SystemClock.uptimeMillis() + 1200;
             if (!editing) {
                 editing = true;
+                active = new java.lang.ref.WeakReference<>(this);
+                setVisibility(VISIBLE);
+                margin(previousMargin + dp(54));
+                apply(true);
                 window.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
                 window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN);
                 window.setFocusable(true);
@@ -361,6 +479,12 @@ final class ReactionPicker {
         void finishInput() {
             if (!editing) return;
             editing = false;
+            if (active.get() == this) active.clear();
+            input.setText("");
+            removeCallbacks(filter);
+            setVisibility(GONE);
+            margin(previousMargin);
+            if (!detached) apply(true);
             android.view.inputmethod.InputMethodManager ime =
                     getContext()
                             .getSystemService(android.view.inputmethod.InputMethodManager.class);
@@ -384,6 +508,7 @@ final class ReactionPicker {
                     return;
                 }
                 data.updating = true;
+                data.searching = editing;
                 List<Object> result = data.render(input.getText().toString(), prefs(getContext()));
                 callMethod(owner, "n0", result);
                 if (scroll) callMethod(list, "scrollToPosition", 0);
@@ -396,6 +521,8 @@ final class ReactionPicker {
 
         @Override
         protected void onDetachedFromWindow() {
+            if (protecting())
+                XposedBridge.log("CustomEmojiReaction: search window detached during IME transition");
             detached = true;
             removeCallbacks(filter);
             finishInput();
@@ -468,6 +595,8 @@ final class ReactionPicker {
             Activity host = activity((Context) getObjectField(cb, "a"));
             if (host == null) host = activity(view.getContext());
             if (host == null || host.isFinishing() || host.isDestroyed()) return;
+            SearchBar bar = barFor(view);
+            if (bar != null) bar.protectedUntil = 0;
             Picker picker = new Picker(host, cb, getObjectField(cb, "b"), data);
             picker.confirm(item);
         } catch (Throwable e) {
@@ -495,6 +624,7 @@ final class ReactionPicker {
     static class Item {
         int type, id, code;
         String name, key;
+        boolean extended;
 
         Item(int t, int i, int c, String n) {
             type = t;
@@ -514,7 +644,9 @@ final class ReactionPicker {
 
         List<?> original;
         boolean updating;
-        int insertAt;
+        int insertAt, recentStart = -1, searchAt = -1, validCount = 247;
+        int[] codes = new int[0];
+        boolean searching;
         final List<Item> additional = new ArrayList<>();
         final Map<String, Item> index = new HashMap<>();
 
@@ -541,7 +673,10 @@ final class ReactionPicker {
                 if (title != null
                         && (title.equals(recent)
                                 || title.contains("最近使用")
-                                || title.contains("最近回应"))) found = true;
+                                || title.contains("最近回应"))) {
+                    found = true;
+                    recentStart = i;
+                }
             }
             if (found) insertAt = original.size();
             for (Item x : qq) {
@@ -553,9 +688,15 @@ final class ReactionPicker {
         }
 
         ArrayList<Object> render(String text, SharedPreferences preferences) {
+            searchAt = -1;
             extra.clear();
             ArrayList<Object> out = new ArrayList<>();
             String s = text.trim().replace("\uFE0F", "");
+            if (searching && s.isEmpty()) {
+                group(out, "QQ 表情", qq);
+                group(out, "Emoji", unicode);
+                return out;
+            }
             if (!s.isEmpty()) {
                 List<Item> results = new ArrayList<>();
                 if (valid(s.codePointAt(0))) {
@@ -575,7 +716,7 @@ final class ReactionPicker {
                 else group(out, "搜索结果 · " + results.size(), results);
                 return out;
             }
-            out.addAll(original.subList(0, insertAt));
+            recentRows(out);
             pad(out);
             List<Item> saved = new ArrayList<>();
             for (String key : preferences.getString("stars", "").split(","))
@@ -583,11 +724,64 @@ final class ReactionPicker {
             Collections.reverse(saved);
             if (saved.isEmpty()) header(out, "我的收藏 · 长按扩展表情收藏");
             else group(out, "我的收藏", saved);
+            searchAt = out.size();
+            for (int i = 0; i < columns; i++) out.add(blank);
             out.addAll(original.subList(insertAt, original.size()));
             pad(out);
             group(out, "更多 QQ 表情", additional);
             group(out, "全部 Emoji", unicode);
             return out;
+        }
+
+        // Preserve native local IDs, but render raw Unicode or extended table offsets ourselves.
+        void recentRows(List<Object> out) {
+            if (recentStart < 0) {
+                if (!confirmed.isEmpty()) {
+                    List<Item> local = new ArrayList<>();
+                    for (int cp : confirmed)
+                        if (index.containsKey("2-" + cp)) local.add(index.get("2-" + cp));
+                    group(out, "最近使用", local);
+                }
+                return;
+            }
+            out.addAll(original.subList(0, Math.min(insertAt, recentStart + columns)));
+            Set<Integer> seen = new HashSet<>();
+            List<Object> nativeCells = new ArrayList<>();
+            for (int i = recentStart + columns; i < insertAt; i++) {
+                Object obj = original.get(i);
+                if (!info.isInstance(obj)) {
+                    nativeCells.add(obj);
+                    continue;
+                }
+                int type = getIntField(obj, "emotionType"), code = getIntField(obj, "code");
+                if (code < 0) continue;
+                if (type == 2) {
+                    int cp = code;
+                    if (code >= 0 && code < codes.length) cp = codes[code];
+                    if (cp >= 0 && valid(cp)) {
+                        if (!seen.add(cp)) continue;
+                        if (code >= validCount) {
+                            Item value = index.get("2-" + cp);
+                            if (value == null)
+                                value = new Item(2, cp, cp, new String(Character.toChars(cp)));
+                            nativeCells.add(value);
+                            continue;
+                        }
+                    }
+                }
+                nativeCells.add(obj);
+            }
+            int missing = 0;
+            for (int cp : confirmed)
+                if (seen.add(cp) && index.containsKey("2-" + cp))
+                    nativeCells.add(missing++, index.get("2-" + cp));
+            for (Object obj : nativeCells) {
+                if (obj instanceof Item) {
+                    extra.put(out.size(), (Item) obj);
+                    out.add(blank);
+                } else out.add(obj);
+            }
+            pad(out);
         }
 
         void header(List<Object> out, String name) {
@@ -637,6 +831,8 @@ final class ReactionPicker {
                                 faces.getClassLoader());
                 int[] table = (int[]) getStaticObjectField(constants, "EMOJI_CODES");
                 int count = getStaticIntField(constants, "VALID_EMOJI_COUNT");
+                codes = table;
+                validCount = count;
                 for (int i = 0; i < Math.min(count, table.length); i++) {
                     int cp = table[i];
                     if (valid(cp) && mapped.add(cp))
@@ -685,7 +881,8 @@ final class ReactionPicker {
                 toast(c, "读取回应状态失败");
                 return;
             }
-            if (x.type == 2 && !mapped.contains(x.id)) label += "\n试用表情，QQ 可能不支持或不显示。";
+            x.extended = x.type == 2 && !mapped.contains(x.id);
+            if (x.extended) label += "\n试用表情，QQ 可能不支持或不显示。";
             new AlertDialog.Builder(c)
                     .setTitle(remove ? "取消这个回应？" : "用这个表情回应？")
                     .setMessage(label + "\n再次回应同一表情可能取消已有回应。")
